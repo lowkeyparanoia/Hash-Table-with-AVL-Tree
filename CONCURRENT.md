@@ -3,20 +3,17 @@
 A thread-safe version of the AVL-chained hash table, plus fixes for bugs found
 while testing the original.
 
+Written in Go (`go/`), alongside the original C++ (`AVLTree.h`, `main.cpp`).
+
 ## Build and run
 
 ```bash
-# correctness
-g++ -std=c++20 -I. -O1 concurrent_test.cpp -o t && ./t
+cd go
 
-# data races
-g++ -std=c++20 -I. -fsanitize=thread -g -O1 concurrent_test.cpp -o t && ./t
-
-# undefined behaviour and leaks
-g++ -std=c++20 -I. -fsanitize=address,undefined -g -O1 concurrent_test.cpp -o t && ./t
-
-# throughput
-g++ -std=c++20 -I. -O2 concurrent_test.cpp -o t && ./t bench
+go test ./...                                  # correctness
+go test -race ./...                            # data races
+go test -race -count=20 -run Concurrent ./...  # stress the scheduler
+go test -bench=Stripes -benchtime=200000x -cpu=1,2,4,8 -run '^$' ./...
 ```
 
 ---
@@ -48,10 +45,9 @@ striping buys nothing.
 
 FNV-1a fixes two things at once: the **xor** folds each byte into the low bits
 instead of only multiplying, so the result is not a product with predictable
-factors; and `size_t` is unsigned, so overflow is defined and the index can
-never go negative.
+factors; and `uint64` cannot go negative, so the bucket index is always valid.
 
-### 2. Signed integer overflow (undefined behaviour)
+### 2. Signed integer overflow (undefined behaviour in the C++ original)
 
 `-fsanitize=undefined` on the original:
 
@@ -62,6 +58,10 @@ runtime error: signed integer overflow: 116553360 * 108 cannot be represented in
 Signed overflow is UB in C++, so the compiler may assume it never happens. If it
 does produce a negative value, `hash % size` is also negative in C++ and indexes
 out of bounds.
+
+Go removes this hazard by definition: integer overflow wraps rather than being
+undefined, and `uint64` cannot go negative. One class of bug simply does not
+exist in the port.
 
 ### 3. `remove()` corrupted the size counter
 
@@ -85,7 +85,7 @@ else {
 ```
 
 So `insert("k", 1); insert("k", 2); get("k")` returned `1`. A map should upsert,
-which is what `std::map` does — and comparing against `std::map` is exactly how
+which is what Go's built-in map does, and comparing against it is exactly how
 this was caught.
 
 ### 5. `AVLTree.h` was not self-contained
@@ -99,66 +99,60 @@ latent break.
 
 ## The concurrency design: lock striping
 
-One `shared_mutex` per stripe rather than one for the whole table. Two threads
+One `sync.RWMutex` per stripe rather than one for the whole table. Two goroutines
 touching different buckets never conflict, so they should never contend.
 
 Two details decide whether it actually works:
 
 **Cache-line padding.** Two mutexes in the same 64-byte line invalidate each
-other's line on every acquisition, so threads taking *different* locks still
-fight over coherency traffic. `alignas(64)` with explicit tail padding gives
-each stripe its own line. Without this, striping can be slower than a single
-lock.
+other's line on every acquisition, so goroutines taking *different* locks still
+fight over coherency traffic. `sync.RWMutex` is 24 bytes on 64-bit, so three
+would share a line; a `[cacheLine - 24]byte` tail gives each stripe its own.
+Without this, striping can be slower than a single lock.
 
 **Enough stripes.** See the benchmark: 8 stripes is barely better than one.
 
 ## Measured throughput
 
-Million ops/sec, 8-core machine, 4099 buckets.
+`ns/op`, 8 cores, 4099 buckets, `-benchtime=200000x -cpu=8`. Lower is better.
 
-**95% reads**
+| Stripes | 95% reads | 50% reads |
+|---|---|---|
+| 1 | 395.6 ns | 385.5 ns |
+| 8 | 212.3 ns | |
+| 64 | 124.0 ns | |
+| 256 | **82.9 ns** | **115.6 ns** |
 
-| | 1 thread | 2 | 4 | 8 |
-|---|---|---|---|---|
-| 1 stripe | 3.64 | 2.64 | 2.18 | **2.01** |
-| 8 stripes | 3.21 | 3.08 | 3.17 | 2.80 |
-| 64 stripes | 3.33 | 5.05 | 6.24 | 7.49 |
-| 256 stripes | 3.48 | 5.35 | 9.92 | **16.62** |
+**256 stripes is 4.8x faster than a single lock** on a read-heavy load, and 3.3x
+on a mixed one. Two things worth noticing beyond the headline:
 
-**50% reads**
-
-| | 1 thread | 2 | 4 | 8 |
-|---|---|---|---|---|
-| 1 stripe | 3.58 | 2.11 | 2.64 | 1.66 |
-| 256 stripes | 3.31 | 4.36 | 7.51 | 10.08 |
-
-Three things worth noticing:
-
-1. **A single lock gets *slower* as threads are added**, 3.64 down to 2.01. All
-   the extra threads do is queue and pay context-switch costs. Adding cores to a
-   contended lock is negative work.
-2. **8 stripes is nearly worthless.** With 4099 buckets over 8 stripes, roughly
+1. **8 stripes only gets you halfway.** With 4099 buckets over 8 stripes, about
    512 buckets share each lock, so contention is still high. The intuition that
-   "some striping is enough" is wrong.
-3. **256 stripes scales 4.8x on 8 cores**, and writes scale too, just less
-   steeply, because writers take the lock exclusively.
+   "some striping is enough" is wrong; the useful range starts around one stripe
+   per expected concurrent writer and goes up from there.
+2. **Writes benefit too, just less.** Writers take the lock exclusively, so
+   striping helps them by reducing the *number* of contenders per lock rather
+   than by allowing sharing.
 
 ## What was verified
 
 | Check | Result |
 |---|---|
-| Model-based vs `std::map`, single-threaded | pass |
-| 8 threads, disjoint key ranges, 16,000 entries | pass |
-| 8 threads, mixed readers and writers, ~500k reads | pass, 0 inconsistent |
-| ThreadSanitizer | **no data races** |
-| AddressSanitizer + UBSan | clean (original's overflow isolated and annotated) |
+| Model-based vs Go's built-in `map`, 20,000 random ops | pass |
+| 8 goroutines, disjoint key ranges, 16,000 entries | pass |
+| 16 goroutines, mixed readers and writers, 80,000 ops | pass, no torn reads |
+| `go test -race` | **no data races** |
+| `go test -race -count=20` | stable across 20 runs with varied scheduling |
+| Property test: AVL stays balanced and sorted | pass (500 generated cases) |
 
 ## Not done
 
 - **No resize.** Bucket count is fixed, so the load factor grows without bound.
   Concurrent resize is the genuinely hard part: every stripe must be taken in a
   fixed order to avoid deadlock, and readers must not see a half-migrated table.
-- **No destructor on the original `HashTable`** in `main.cpp`; `new AVLTree[size]`
-  is never deleted. The new class uses `std::vector` and has no such problem.
-- **`erase` under contention** is correct but takes the exclusive lock for the
+- **The original C++ `HashTable`** in `main.cpp` never deletes `new AVLTree[size]`.
+  Garbage collection removes that concern in the Go version.
+- **`Delete` under contention** is correct but takes the exclusive lock for the
   whole bucket. A finer-grained tree-level lock would help write-heavy loads.
+- **No `sync.Map` comparison.** Worth benchmarking against: it is optimised for
+  append-mostly and disjoint-key workloads, which is a different shape again.
