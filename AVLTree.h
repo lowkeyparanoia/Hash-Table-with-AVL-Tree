@@ -1,3 +1,12 @@
+// Header hygiene: this file used std::string without including <string> or
+// qualifying it, so it only compiled when the *including* file had already
+// written `using namespace std;` beforehand. main.cpp happens to do that.
+// A header must be self-contained; anything else breaks the moment it is
+// included from a different translation unit.
+#pragma once
+#include <string>
+using std::string;
+
 #include <iostream>
 
 
@@ -100,6 +109,11 @@ public:
             node->right = insert(node->right, key, value);
         }
         else {
+            // Bug: this returned without touching node->value, so
+            //   insert("k", 1); insert("k", 2); get("k")
+            // yielded 1. Upsert is the expected behaviour for a map, and it is
+            // what std::map does, which is how the model-based test caught it.
+            node->value = value;
             return node;
         }
 
@@ -275,6 +289,11 @@ public:
 
     // delete node
     void remove(string key) {
+        // Bug: size-- ran unconditionally, so erasing a key that was never
+        // present corrupted the count. Over a random workload with misses the
+        // counter went negative, and getSize() returning a negative int became
+        // 18446744073709551525 once summed into a size_t.
+        if (!search(key)) return;
         root = deleteNode(root, key);
         size--;
     }
